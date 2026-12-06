@@ -97,6 +97,7 @@ interface Consulta {
   not(coluna: string, operador: string, valor: unknown): Consulta;
   filter(coluna: string, operador: string, valor: unknown): Consulta;
   gte(coluna: string, valor: unknown): Consulta;
+  lt(coluna: string, valor: unknown): Consulta;
   order(coluna: string, opcoes?: { ascending?: boolean }): Consulta;
   limit(n: number): Consulta;
   maybeSingle(): Promise<{ data: Linha | null; error: null }>;
@@ -184,6 +185,7 @@ function fazerAdmin(banco: Banco, rpcs: Linha[]) {
         return (filtros.push((l) => (l[col] ?? null) !== val), c);
       },
       gte: (col, val) => (filtros.push((l) => (l[col] as never) >= (val as never)), c),
+      lt: (col, val) => (filtros.push((l) => (l[col] as never) < (val as never)), c),
       order: (col, opcoes) => ((ordem = { coluna: col, asc: opcoes?.ascending !== false }), c),
       limit: (n) => ((limite = n), c),
       maybeSingle: () => Promise.resolve({ data: filtradas()[0] ?? null, error: null }),
@@ -224,7 +226,11 @@ function montarBanco(c: Cenario): Banco {
         metadata: {},
       },
     ],
-    conversations: [{ id: CONV, organization_id: ORG, channel_session_id: null, active_ai_agent_id: null }],
+    // `organizations` é o embed que o portão de elegibilidade lê: sem status a
+    // empresa não opera, e o worker pula antes de medir (a régua do handoff).
+    conversations: [
+      { id: CONV, organization_id: ORG, channel_session_id: null, active_ai_agent_id: null, organizations: { status: "active" } },
+    ],
     // O worker só mede com um agente no ar (#1936): sem ele, sai com `nenhum_agente_no_ar`.
     ai_agents: [
       {
@@ -380,6 +386,22 @@ beforeEach(() => {
   } as unknown as Awaited<ReturnType<typeof generateObject>>);
 });
 
+it("com apenas um agente de voz ativo, não mede o clima de mensagens", async () => {
+  const cenario = { credenciais: [credencial(CRED_OPENAI, "openai", "sk-openai-da-tela")] };
+  const banco = montarBanco(cenario);
+  Object.assign(banco.ai_agents![0]!, {
+    channel: "voice",
+    kind: "rag_bot",
+    published_version_id: null,
+  });
+
+  const { resultado } = await rodar(cenario, banco);
+
+  expect(resultado).toEqual({ skipped: true, reason: "nenhum_agente_no_ar" });
+  expect(generateObject).not.toHaveBeenCalled();
+  expect(banco.llm_calls).toHaveLength(0);
+});
+
 describe("D12 — o clima roda com a chave colada pela tela", () => {
   it("chave da Anthropic cadastrada em Credenciais, .env vazio: o clima é medido", async () => {
     const { resultado, banco } = await rodar({
@@ -451,6 +473,34 @@ describe("D12 — o clima roda com a chave colada pela tela", () => {
       expect(banco.llm_calls[0]).toMatchObject({ provider: "openai", model: "openai/gpt-5.6-terra" });
     } finally {
       envMock.OPENAI_API_KEY = "";
+    }
+  });
+
+  // O vínculo do clima aponta para outro provedor e a credencial dele não resolve:
+  // o gateway recua para a chave Anthropic do `.env` (origem `padrao`). A linha diz
+  // `chave_da_instalacao`, não `variavel_de_ambiente` — com esta, o aviso de saldo
+  // descartava a falha atual achando que o ponto já tinha trocado de provedor (#5572).
+  it("vínculo ligado sem credencial que resolva, chave Anthropic no .env: a linha diz que a chave da instalação atendeu", async () => {
+    envMock.ANTHROPIC_API_KEY = "sk-ant-da-instalacao";
+    try {
+      const { resultado, banco } = await rodar({
+        settings: { llm: { provider: "openrouter" } },
+        bindings: [
+          {
+            organization_id: ORG,
+            purpose: "sentiment_classify",
+            provider: "openrouter",
+            credential_id: null,
+            model_id: "qwen/qwen3.8",
+            base_url: null,
+            is_enabled: true,
+          },
+        ],
+      });
+      expect(resultado.skipped, `o worker desistiu: ${resultado.reason ?? "-"}`).toBe(false);
+      expect(banco.llm_calls[0]).toMatchObject({ status: "ok", origem_da_escolha: "chave_da_instalacao" });
+    } finally {
+      envMock.ANTHROPIC_API_KEY = "";
     }
   });
 
@@ -714,7 +764,7 @@ describe("o Jev no worker de clima", () => {
     // Execuções diz o que aconteceu NESTA mensagem: o Jev observou, não decidiu.
     expect(linhasDoJev(banco)[0]).toMatchObject({ status: "ok", origem_da_escolha: "jev_observacao" });
     expect(linhasDaIaDeSempre(banco)).toHaveLength(1);
-    expect(linhasDaIaDeSempre(banco)[0]).toMatchObject({ status: "ok", origem_da_escolha: null });
+    expect(linhasDaIaDeSempre(banco)[0]).toMatchObject({ status: "ok", origem_da_escolha: "padrao_da_organizacao" });
     expect(alertas(rpcs)[0]!["p_payload"]).toMatchObject({ sentiment_engine: "llm" });
   });
 
@@ -839,8 +889,10 @@ describe("o Jev no worker de clima", () => {
     expect(resultado).toEqual({ skipped: false, sentiment_score: 0.2 });
     expect(chamadasAoJev).toHaveLength(0);
     expect(linhasDoJev(banco)).toHaveLength(0);
-    // O caminho de antes do Jev, byte a byte: sem origem, sem motor novo na linha.
-    expect(linhasDaIaDeSempre(banco)[0]).toMatchObject({ status: "ok", origem_da_escolha: null });
+    // O caminho de antes do Jev: sem motor novo na linha, e a origem é a da resolução
+    // (a credencial da organização), a mesma que o aviso de saldo usa para saber se
+    // o ponto trocou de provedor (#5572).
+    expect(linhasDaIaDeSempre(banco)[0]).toMatchObject({ status: "ok", origem_da_escolha: "padrao_da_organizacao" });
   });
 
   it("disjuntor aberto: a pergunta não sai e a IA de sempre mede como reserva", async () => {
@@ -895,8 +947,9 @@ describe("o aviso do Jev na Central", () => {
     expect(banco.agent_inbox_items[0]).toMatchObject({ severity: "critical" });
     expect(banco.agent_inbox_items[0]!.body).toContain(AVISO_DO_JEV.semReserva);
     expect(banco.agent_inbox_items[0]!.body).not.toContain(AVISO_DO_JEV.comReserva);
-    // A linha de erro da IA de sempre não diz "mediu no lugar dele".
-    expect(linhasDaIaDeSempre(banco)[0]).toMatchObject({ status: "erro", origem_da_escolha: null });
+    // A linha de erro da IA de sempre não diz "mediu no lugar dele". Leva a origem da
+    // resolução, para o aviso de saldo reconhecer quando o ponto trocou de provedor.
+    expect(linhasDaIaDeSempre(banco)[0]).toMatchObject({ status: "erro", origem_da_escolha: "padrao_da_organizacao" });
   });
 
   it("o aviso aberto acompanha o desfecho: coberto vira crítico quando a reserva some", async () => {
@@ -1278,9 +1331,9 @@ describe("os pedidos do cliente no worker de clima", () => {
 
   it.each([
     ["contato bloqueado", { contato: { is_blocked: true } }],
-    ["pessoa no comando da conversa", { conversa: { assignee_kind: "user" } }],
-    ["conversa silenciada", { conversa: { bot_silenced_until: "2999-01-01T00:00:00.000Z" } }],
-    ["contato passado para uma pessoa", { conversa: { contacts: { force_human: true } } }],
+    ["pessoa no comando da conversa", { conversa: { assignee_kind: "user" }, vetoDaElegibilidade: true }],
+    ["conversa silenciada", { conversa: { bot_silenced_until: "2999-01-01T00:00:00.000Z" }, vetoDaElegibilidade: true }],
+    ["contato passado para uma pessoa", { conversa: { contacts: { force_human: true } }, vetoDaElegibilidade: true }],
     ["conversa de grupo", { conversa: { is_group: true } }],
     // Pausar pela tela grava SÓ `paused_at`: a versão segue publicada e o
     // ponteiro fica (`app/app/ai/agents/_actions.ts`). O dreno enfileira o
@@ -1294,7 +1347,7 @@ describe("os pedidos do cliente no worker de clima", () => {
     ["o único agente publicado em OUTRO número", { sessaoDoAgente: OUTRO_NUMERO }],
     ["conversa sem número", { conversa: { channel_session_id: null } }],
     // A empresa suspensa: o portão veta o turno (`org_nao_operante`), então o Jev não pergunta.
-    ["empresa suspensa", { conversa: { organizations: { status: "suspended" } } }],
+    ["empresa suspensa", { conversa: { organizations: { status: "suspended" } }, vetoDaElegibilidade: true }],
   ])("%s: o turno não rodaria, e os pedidos não são perguntados", async (_caso, over) => {
     fornecedor(respostaPorPergunta({ humano: 0.99 }));
     const cenario = jevLigado("decide");
@@ -1302,10 +1355,11 @@ describe("os pedidos do cliente no worker de clima", () => {
     expect(perguntasDosPedidos()).toEqual([]);
     // Sem NENHUM agente no ar na empresa (o único pausado, despublicado ou
     // arquivado), o worker inteiro sai antes do clima (#1936,
-    // `nenhum_agente_no_ar`): não há controle a medir. Nos outros casos há um
-    // agente no ar, e o clima segue medindo.
-    const semAgenteNoAr = "agente" in over;
-    expect(doClima(), "o clima segue medindo (controle)").toHaveLength(semAgenteNoAr ? 0 : 1);
+    // `nenhum_agente_no_ar`). Com a elegibilidade vetando a conversa, também:
+    // o handoff recusaria o alerta pela mesma régua, então medir seria pagar
+    // por nada. Nos outros casos há quem atenda, e o clima segue medindo.
+    const semEfeito = "agente" in over || "vetoDaElegibilidade" in over;
+    expect(doClima(), "o clima mede só quando o alerta teria efeito").toHaveLength(semEfeito ? 0 : 1);
     expect(banco.jev_observacoes ?? []).toEqual([]);
   });
 
@@ -1626,5 +1680,60 @@ describe("o aviso do Jev com o título antigo", () => {
     const { banco: depois } = await rodar(cenario, banco);
     expect(depois.agent_inbox_items).toHaveLength(1);
     expect(depois.agent_inbox_items[0]).toMatchObject({ title: AVISO_DO_JEV.titulo, status: "open" });
+  });
+});
+
+describe("o clima lê a última fala da equipe na conversa (#5561)", () => {
+  // Função, não constante: `credencial()` carimba o ORG do caso, que só nasce no beforeEach.
+  const cenario = (): Cenario => ({
+    settings: { llm: { provider: "anthropic" } },
+    credenciais: [credencial(CRED_ANTHROPIC, "anthropic", "sk-ant-da-tela")],
+  });
+  const QUANDO = "2026-12-01T10:00:00.000Z";
+  const PERGUNTA = "Você já é nosso cliente?";
+
+  function mundo(outras: Linha[]): Banco {
+    const banco = montarBanco(cenario());
+    Object.assign(banco.messages[0]!, { body: "Nao", created_at: QUANDO });
+    banco.messages.push(...outras);
+    return banco;
+  }
+  function saida(body: string, extra: Linha = {}): Linha {
+    return { id: randomUUID(), organization_id: ORG, conversation_id: CONV, direction: "outbound", sent_via: "ai", body, metadata: {}, ...extra };
+  }
+  function promptEnviado(): string {
+    const chamada = vi.mocked(generateObject).mock.calls[0]?.[0] as { prompt?: unknown } | undefined;
+    return String(chamada?.prompt ?? "");
+  }
+
+  it("a última outbound ANTERIOR, da mesma conversa e organização, vai junto ao classificador", async () => {
+    const banco = mundo([
+      saida("Bom dia! Como posso ajudar?", { created_at: "2026-12-01T09:50:00.000Z" }),
+      saida(PERGUNTA, { created_at: "2026-12-01T09:59:00.000Z" }),
+      saida("fala de DEPOIS da mensagem medida", { created_at: "2026-12-01T10:01:00.000Z" }),
+      saida("fala de OUTRA conversa", { conversation_id: randomUUID(), created_at: "2026-12-01T09:59:30.000Z" }),
+      saida("fala de OUTRA organização", { organization_id: randomUUID(), created_at: "2026-12-01T09:59:40.000Z" }),
+      { id: randomUUID(), organization_id: ORG, conversation_id: CONV, direction: "inbound", body: "fala do CLIENTE", metadata: {}, created_at: "2026-12-01T09:59:50.000Z" },
+    ]);
+
+    const { resultado } = await rodar(cenario(), banco);
+
+    expect(resultado, `o worker desistiu: ${resultado.reason ?? "-"}`).toMatchObject({ skipped: false });
+    expect(generateObject).toHaveBeenCalledTimes(1);
+    const prompt = promptEnviado();
+    expect(prompt.startsWith("Nao")).toBe(true);
+    expect(prompt).toContain(PERGUNTA);
+    for (const intrusa of ["Bom dia!", "DEPOIS", "OUTRA conversa", "OUTRA organização", "fala do CLIENTE"]) {
+      expect(prompt, `entrou no contexto: ${intrusa}`).not.toContain(intrusa);
+    }
+  });
+
+  it("sem fala da equipe antes, o prompt é a mensagem, byte a byte", async () => {
+    const banco = mundo([saida("fala de DEPOIS", { created_at: "2026-12-01T10:05:00.000Z" })]);
+
+    await rodar(cenario(), banco);
+
+    expect(generateObject).toHaveBeenCalledTimes(1);
+    expect(promptEnviado()).toBe("Nao");
   });
 });
