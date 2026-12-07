@@ -15,6 +15,12 @@ export interface ChannelSession {
   waha_session_name: string | null;
   display_name: string | null;
   phone_number: string | null;
+  /**
+   * Cor ESCOLHIDA para este número (`#rrggbb` da paleta das etiquetas), gravada
+   * na tela de Conexões (#5469). `null`/ausente = o número continua com a cor
+   * derivada do id, que é o comportamento de antes da coluna existir.
+   */
+  label_color?: string | null;
   status: string;
   status_reason: string | null;
   last_health_check_at: string | null;
@@ -71,6 +77,17 @@ export function useChannelSessions(opts?: { refetchInterval?: number; enabled?: 
     isError: query.isError,
     /** A migration 0100 não rodou neste banco: canal excluído volta à lista. */
     schemaOutdated: query.data?.meta?.schema_outdated === true,
+    /**
+     * Uma nova tentativa, para quem DECIDE alguma coisa com a lista e não pode
+     * confundir "ainda carregando" com "nada aqui" — o seletor de canal da
+     * conversa nova (#2382) espera esta leitura na primeira vez em vez de abrir
+     * a conversa sem perguntar por causa de uma corrida de milissegundos.
+     * `undefined` = tentativa falhou; quem chama decide o que fazer (aquela
+     * tela segue sem escolha, como antes — uma leitura ruim não pode travar o
+     * atendimento).
+     */
+    refetch: async (): Promise<ChannelSession[] | undefined> =>
+      (await query.refetch()).data?.data,
   };
 }
 
