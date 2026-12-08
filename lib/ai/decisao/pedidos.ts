@@ -61,7 +61,7 @@
  * sozinha). Nunca lança.
  */
 import type { InboxKind } from "@/lib/agent-engine/db/repository";
-import { costCents } from "@/lib/agent-engine/edge/llm/pricing";
+import { costCentsComDegrau } from "@/lib/agent-engine/edge/llm/pricing";
 import { traduzir } from "@/lib/i18n/dicionario";
 import type { Idioma } from "@/lib/i18n/idiomas";
 import { logger } from "@/lib/logger";
@@ -312,6 +312,23 @@ export async function observarPedidos(
   deps: DependenciasDoPonto = {},
 ): Promise<PedidosObservados> {
   const nada: PedidosObservados = { entrada: e, respondidos: [], nova: false };
+  // Contato pessoal (spec 21, caminho 7 — belt): com a etapa 6 o turno não
+  // roda e o Jev do turno nem é perguntado; se algum outro chamador chegar
+  // aqui com pessoal, não pergunta nada — mesmo padrão do early-return abaixo.
+  if (e.contactId) {
+    try {
+      const { data } = await admin
+        .from("contacts")
+        .select("is_personal")
+        .eq("organization_id", e.organizationId)
+        .eq("id", e.contactId)
+        .maybeSingle();
+      if ((data as { is_personal?: boolean } | null)?.is_personal === true) return nada;
+    } catch {
+      // Sem a leitura não há veredito: segue o caminho de sempre, que decide
+      // pelo turno — hoje, pessoal não tem turno (etapa 6).
+    }
+  }
   try {
     if (e.mensagem.trim() === "" || !turnoRodaria(e.turno)) return nada;
     const aPerguntar = pedidosAPerguntar(e.config, e.regraPegou);
@@ -414,7 +431,7 @@ async function gravar(
     output_tokens: r.uso.tokensDeSaida,
     // Fracionário: a centavo por chamada, o Jev custaria ~600x o preço real.
     // Versão sem preço na tabela sai `null`, nunca o preço de outra.
-    cost_cents: costCents(r.modelo, {
+    cost_cents: costCentsComDegrau(r.modelo, {
       inputTokens: r.uso.tokensDeEntrada,
       outputTokens: r.uso.tokensDeSaida,
       cacheReadTokens: 0,

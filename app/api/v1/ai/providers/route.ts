@@ -1,4 +1,9 @@
 import { requireSupportWrite } from "@/lib/impersonate/support";
+import {
+  MENSAGEM_PROVEDOR_DESLIGADO,
+  provedorDesligadoNaInstalacao,
+  provedorOferecido,
+} from "@/lib/ai/pontos/provedores-oferecidos";
 /**
  * GET/PUT /api/v1/ai/providers — a configuração de IA de cada ponto do sistema.
  *
@@ -13,6 +18,12 @@ import { requireSupportWrite } from "@/lib/impersonate/support";
  * perdido.
  */
 import { enxergaImagem } from "@/lib/ai/pontos/capacidade-em-vigor";
+import {
+  gravarMarcaDeVisao,
+  marcaDeVisaoDe,
+  marcasDeVisaoDe,
+  PROVEDOR_COM_ENDPOINT_PROPRIO,
+} from "@/lib/ai/pontos/visao-da-organizacao";
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 
@@ -22,19 +33,25 @@ import { requireRole } from "@/lib/auth/require-role";
 import { roleAtLeast } from "@/lib/auth/types";
 import {
   decidirBinding,
+  escolherModeloEconomico,
   EXPLICACAO_DA_ORIGEM,
+  PONTOS_DO_AGENTE_COM_ESCOLHA_NO_PAINEL,
   PONTOS_DO_AGENTE_PUBLICADO,
   PONTOS_QUE_HERDAM_DO_AGENTE,
   type LinhaDeBinding,
 } from "@/lib/ai/pontos/resolver";
 import { PAPEIS, PONTOS_DE_IA, PONTO_POR_ID } from "@/lib/ai/pontos/registro";
-import { PROVEDORES, ehProvedorSuportado } from "@/lib/ai/pontos/provedores";
+import { PROVEDORES, ehProvedorSuportado, PROVEDOR_POR_ASSINATURA } from "@/lib/ai/pontos/provedores";
+import { ehProvedorDeServicoSuportado } from "@/lib/ai/pontos/provedores-de-servico";
+import { listarModelosDaAssinaturaOuVazio } from "@/lib/ai/catalogo/modelos-da-assinatura";
 import { validarBinding } from "@/lib/ai/pontos/validar-binding";
 import { lerAmbiente } from "@/lib/instalacao/ambiente";
 import { decidirTranscricao } from "@/lib/messaging/media/escada-de-transcricao";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 import { traduzir } from "@/lib/i18n/dicionario";
+import { temPrecoNoMotor } from "@/lib/agent-engine/edge/llm/pricing";
+import { modeloAposentadoNoProvedor } from "@/lib/agent-engine/edge/llm/modelos-aposentados";
 
 export const dynamic = "force-dynamic";
 
@@ -44,9 +61,22 @@ interface ModeloDoCatalogo {
   display_name: string;
   supports_tools: boolean;
   supports_vision: boolean;
+  supports_embedding: boolean;
   input_price_per_million_cents: number | null;
   output_price_per_million_cents: number | null;
   context_window: number | null;
+}
+
+/** O knob de ambiente dos pontos do degrau econômico — o mesmo que `lib/agent-engine/env.ts` lê no worker. */
+function knobDoPontoEconomico(pontoId: string): string | undefined {
+  const nome =
+    pontoId === "stage_classifier"
+      ? "STAGE_CLASSIFIER_MODEL"
+      : pontoId === "jailbreak_detect"
+        ? "JAILBREAK_CLASSIFIER_MODEL"
+        : undefined;
+  const valor = nome === undefined ? undefined : process.env[nome]?.trim();
+  return valor ? valor : undefined;
 }
 
 export async function GET(): Promise<Response> {
@@ -64,13 +94,13 @@ export async function GET(): Promise<Response> {
       .eq("organization_id", org.orgId),
     db
       .from("ai_provider_credentials")
-      .select("id, provider, label, api_key_last4, validated_at, is_active")
+      .select("id, provider, label, api_key_last4, validated_at, is_active, models_available")
       .eq("organization_id", org.orgId)
       .eq("is_active", true),
     db
       .from("ai_models")
       .select(
-        "provider, model_id, display_name, supports_tools, supports_vision, input_price_per_million_cents, output_price_per_million_cents, context_window",
+        "provider, model_id, display_name, supports_tools, supports_vision, supports_embedding, input_price_per_million_cents, output_price_per_million_cents, context_window",
       )
       .is("deprecated_at", null)
       .order("provider")
@@ -93,7 +123,7 @@ export async function GET(): Promise<Response> {
   );
 
   const llm = ((orgRes.data?.settings as { llm?: Record<string, unknown> } | null)?.llm ??
-    {}) as { provider?: string; default_model?: string | null };
+    {}) as { provider?: string; default_model?: string | null; enabled_models?: unknown };
   const padraoDaOrganizacao = {
     provider: typeof llm.provider === "string" ? llm.provider : "anthropic",
     defaultModel: typeof llm.default_model === "string" ? llm.default_model : null,
@@ -109,14 +139,93 @@ export async function GET(): Promise<Response> {
   // coluna — a mesma que discordava do motor. Reconciliar aqui, uma vez, é o
   // que faz a lista, o aviso do binding e o motor darem a MESMA resposta.
   // Ver `lib/ai/pontos/capacidade-em-vigor.ts`.
-  const modelos = ((modelosRes.data ?? []) as ModeloDoCatalogo[]).map((m) => ({
+  //
+  // No provedor de endpoint próprio (`custom`) a resposta NÃO vem do catálogo:
+  // vem da marca que ESTA organização gravou (`settings.llm.vision_models`).
+  // Uma linha de `ai_models` para `custom` é da instalação inteira e, portanto,
+  // de outra empresa — não pode ligar a foto no endpoint desta.
+  const marcasDeVisao = marcasDeVisaoDe(llm);
+  const modelosGlobais = ((modelosRes.data ?? []) as ModeloDoCatalogo[]).map((m) => ({
     ...m,
     supports_vision: enxergaImagem({
       provider: m.provider,
       modelId: m.model_id,
       doCatalogo: m.supports_vision,
+      marcaDaOrganizacao:
+        m.provider === PROVEDOR_COM_ENDPOINT_PROPRIO
+          ? marcaDeVisaoDe(marcasDeVisao, m.model_id)
+          : null,
     }),
   }));
+  const temAssinatura = (credsRes.data ?? []).some(
+    (credential) => credential.provider === PROVEDOR_POR_ASSINATURA,
+  );
+  // A listagem da assinatura só ALIMENTA esta tela: se a API do catálogo SIWC
+  // falhar, a tela de Credenciais continua abrindo (com a lista vazia e o
+  // motivo no log) — o editor do agente é quem recebe o erro de cara (#2602).
+  const modelosDaAssinatura = temAssinatura
+    ? await listarModelosDaAssinaturaOuVazio(org.orgId)
+    : null;
+
+  // ─── OS MODELOS DO GATEWAY DA PRÓPRIA ORGANIZAÇÃO ─────────────────────────
+  //
+  // O modelo de um gateway próprio NÃO tem linha em `ai_models` — e, por
+  // decisão do mantenedor na #5523, o interruptor não cria uma: a marca é da
+  // organização. Sem esta lista, o cartão do modelo que o operador escolheu
+  // não teria onde mostrar o interruptor, porque a tela desenha (e o seletor
+  // oferece) o que vem em `modelos`.
+  //
+  // As fontes são as mesmas que `modeloConfiguradoNoPersonalizado` aceita como
+  // "esta organização usa este modelo": binding de um ponto, padrão da
+  // organização, `/models` da credencial e as marcas já gravadas (que mantêm o
+  // cartão visível mesmo depois de o modelo sair de um ponto).
+  const modelosDoPersonalizado = new Set<string>();
+  for (const binding of bindings.values()) {
+    if (binding.provider === PROVEDOR_COM_ENDPOINT_PROPRIO && binding.model_id) {
+      modelosDoPersonalizado.add(binding.model_id);
+    }
+  }
+  if (padraoDaOrganizacao.provider === PROVEDOR_COM_ENDPOINT_PROPRIO) {
+    if (padraoDaOrganizacao.defaultModel) modelosDoPersonalizado.add(padraoDaOrganizacao.defaultModel);
+  }
+  for (const credencial of (credsRes.data ?? []) as { provider: string; models_available?: unknown }[]) {
+    if (credencial.provider !== PROVEDOR_COM_ENDPOINT_PROPRIO) continue;
+    if (!Array.isArray(credencial.models_available)) continue;
+    for (const modelo of credencial.models_available) {
+      if (typeof modelo === "string" && modelo !== "") modelosDoPersonalizado.add(modelo);
+    }
+  }
+  for (const modelo of marcasDeVisao) modelosDoPersonalizado.add(modelo);
+
+  const jaNaLista = new Set(modelosGlobais.map((m) => `${m.provider}|${m.model_id}`));
+  const modelos = [
+    ...modelosGlobais,
+    ...[...modelosDoPersonalizado]
+      .filter((modelId) => !jaNaLista.has(`${PROVEDOR_COM_ENDPOINT_PROPRIO}|${modelId}`))
+      .map((modelId) => ({
+        provider: PROVEDOR_COM_ENDPOINT_PROPRIO,
+        model_id: modelId,
+        display_name: modelId,
+        // O catálogo não opina sobre um modelo que ele nunca viu, e assumir
+        // "sem ferramentas" aqui faria a tela avisar de um defeito que ninguém
+        // mediu num endpoint que ela não conhece. `true` é o default que a
+        // linha manual antiga recebia do banco — o mesmo que valia antes.
+        supports_tools: true,
+        supports_vision: marcaDeVisaoDe(marcasDeVisao, modelId) === true,
+        supports_embedding: false,
+        input_price_per_million_cents: null,
+        output_price_per_million_cents: null,
+        context_window: null,
+      })),
+    ...(modelosDaAssinatura ?? []).map((m) => ({
+      ...m,
+      supports_vision: enxergaImagem({
+        provider: "openai",
+        modelId: m.model_id,
+        doCatalogo: m.supports_vision,
+      }),
+    })),
+  ];
   const capacidadePorModelo = new Map(modelos.map((m) => [`${m.provider}|${m.model_id}`, m]));
 
   // ─── QUEM OUVE O ÁUDIO: a MESMA escada do worker (#2189/#2190) ────────────
@@ -152,6 +261,15 @@ export async function GET(): Promise<Response> {
           }
         : null,
     chaveOpenai: async () => chaveExiste("openai"),
+    // Degrau 0: o mesmo critério do worker — binding ligado no Scribe E chave
+    // do ElevenLabs existente. Sem a chave, a tela anuncia o degrau seguinte,
+    // que é o que o worker de fato roda.
+    elevenlabsEscolhido: async () => {
+      const b = bindings.get("transcricao_de_audio");
+      return b?.is_enabled && b.provider === "elevenlabs" && chaveExiste("elevenlabs")
+        ? { apiKey: "chave-existente", modelId: b.model_id ?? "scribe_v1" }
+        : null;
+    },
   });
 
   const pontos = PONTOS_DE_IA.map((ponto) => {
@@ -162,9 +280,13 @@ export async function GET(): Promise<Response> {
       // herança é a PRESENÇA do `llmOverride`, e esta tela não tem esse sinal:
       // passar o agente para todo ponto faria a coluna "está usando" anunciar o
       // modelo do agente em ponto que nunca o herda — a mesma tela que mente,
-      // virada do avesso.
+      // virada do avesso. O follow-up (`PONTOS_DO_AGENTE_COM_ESCOLHA_NO_PAINEL`)
+      // entra: sem escolha no painel, ele É o agente — e a tela tem de anunciar
+      // o modelo da versão publicada, não o padrão da organização.
       agentePublicado:
-        PONTOS_DO_AGENTE_PUBLICADO.has(ponto.id) || PONTOS_QUE_HERDAM_DO_AGENTE.has(ponto.id)
+        PONTOS_DO_AGENTE_PUBLICADO.has(ponto.id) ||
+        PONTOS_DO_AGENTE_COM_ESCOLHA_NO_PAINEL.has(ponto.id) ||
+        PONTOS_QUE_HERDAM_DO_AGENTE.has(ponto.id)
           ? agentePublicado
           : null,
       // DÍVIDA, não impossibilidade. A justificativa aqui dizia "o servidor web
@@ -176,8 +298,25 @@ export async function GET(): Promise<Response> {
       // `lib/instalacao/ambiente.ts` já faz para as chaves.
       // Enquanto ficar `undefined`, a origem "veio da instalação" nunca aparece
       // nesta tela, mesmo quando é ela que vale em runtime.
-      modeloDeAmbiente: undefined,
+      // Os dois pontos do degrau econômico leem o knob: com ele preenchido, o
+      // motor roda o knob e a tela anunciaria o econômico. Os demais seguem a
+      // dívida descrita acima.
+      modeloDeAmbiente: knobDoPontoEconomico(ponto.id),
       padraoDaOrganizacao,
+      // A MESMA escolha econômica do seam (`binding-do-ponto.ts`), sobre o mesmo
+      // catálogo e a mesma restrição de modelos habilitados — senão a tela
+      // anunciaria o modelo do agente num classificador que roda no econômico.
+      economicoDoProvedor: (provider, modeloAtual) =>
+        escolherModeloEconomico(
+          modelosRes.data ?? [],
+          provider,
+          modeloAtual,
+          Array.isArray(llm.enabled_models)
+            ? llm.enabled_models.filter((m): m is string => typeof m === "string")
+            : [],
+          temPrecoNoMotor,
+          modeloAposentadoNoProvedor,
+        ),
       // A escada só muda a resposta do ponto que ela governa; o resolvedor a
       // lê apenas em `fixo.escada`.
       transcricao,
@@ -233,6 +372,10 @@ export async function GET(): Promise<Response> {
     };
   });
 
+  // O módulo `login_codex` desligado tira a assinatura da lista E a linha do
+  // login das credenciais — a mesma regra da tela de Credenciais.
+  const oferece = await provedorOferecido(createAdminClient());
+
   return ok({
     papeis: PAPEIS,
     pontos,
@@ -241,11 +384,11 @@ export async function GET(): Promise<Response> {
     // ponto; o que faltava era CHEGAR À TELA, e sem isso não havia como
     // mostrá-lo nem trocá-lo (invariante 6: toda configuração tem superfície).
     padrao: padraoDaOrganizacao,
-    provedores: PROVEDORES,
+    provedores: PROVEDORES.filter((p) => oferece(p.id)),
     // Só chave de quem CONVERSA. A do Jev contada aqui apagaria o aviso "você
     // ainda não cadastrou nenhuma chave" com a empresa sem IA para atender, e
     // nenhum ponto desta tela sabe usá-la.
-    credenciais: (credsRes.data ?? []).filter((c) => ehProvedorSuportado(c.provider)),
+    credenciais: (credsRes.data ?? []).filter((c) => oferece(c.provider)),
     // Sem chave cadastrada, o aviso só pode dizer "o atendimento usa a chave que
     // veio na instalação" quando ela existe. A mesma conta de
     // `app/app/ai/credentials/page.tsx`.
@@ -263,10 +406,16 @@ const corpoDoPut = z.object({
   // API é pública) gravava `provider: "foobar"`, a rota respondia 200, e todo
   // uso daquele ponto morria em produção com provedor desconhecido. Metade da
   // defesa transferida e nunca instalada.
+  //
+  // Também aceita provedor de SERVIÇO (voz, hoje): um ponto fixo-com-menu
+  // (`transcricao_de_audio`) pode gravar `provider: "elevenlabs"`, que não
+  // está em `ehProvedorSuportado` (lista de chat). Qual provider vale para
+  // qual PONTO é checado abaixo, em `validarBinding` — aqui só se confirma
+  // que a instalação CONHECE o provider, de algum dos dois mundos.
   provider: z
     .string()
     .min(1)
-    .refine(ehProvedorSuportado, {
+    .refine((p) => ehProvedorSuportado(p) || ehProvedorDeServicoSuportado(p), {
       message:
         "provedor não suportado por esta instalação — escolha um da lista em Agente de IA → Provedores",
     }),
@@ -290,6 +439,8 @@ export async function PUT(req: NextRequest): Promise<Response> {
     return fail("invalid_body", t("corpo inválido"), 422, { details: parsed.error.issues });
   }
   const corpo = parsed.data;
+  const desligado = await provedorDesligado(corpo.provider);
+  if (desligado) return desligado;
 
   const ponto = PONTO_POR_ID.get(corpo.purpose);
   if (!ponto) return fail("ponto_desconhecido", `"${corpo.purpose}" não é um ponto do sistema`, 404);
@@ -306,20 +457,39 @@ export async function PUT(req: NextRequest): Promise<Response> {
     .is("deprecated_at", null)
     .maybeSingle();
 
+  // Modelos da assinatura são por organização e não entram no catálogo global
+  // `ai_models`. Resolva o catálogo da conta conectada para validar capacidades
+  // com a mesma informação que alimenta o seletor da tela. Se a consulta falhar
+  // (rede, 401/403), o modelo fica "desconhecido" e grava com aviso — o mesmo
+  // caminho de antes —, em vez de a falha virar um 500 na gravação.
+  const modeloDaAssinatura =
+    corpo.provider === PROVEDOR_POR_ASSINATURA
+      ? (await listarModelosDaAssinaturaOuVazio(org.orgId)).find((m) => m.model_id === corpo.model_id) ?? null
+      : null;
+  const modeloConhecido =
+    corpo.provider === PROVEDOR_POR_ASSINATURA ? modeloDaAssinatura !== null : modelo !== null;
+
   const validacao = validarBinding({
     pontoId: corpo.purpose,
+    provider: corpo.provider,
     modelo: {
       model_id: corpo.model_id,
-      supports_tools: modelo?.supports_tools ?? false,
+      supports_tools:
+        corpo.provider === PROVEDOR_POR_ASSINATURA
+          ? modeloDaAssinatura?.supports_tools ?? false
+          : modelo?.supports_tools ?? false,
       // A capacidade vem do MOTOR, não da coluna: os dois discordavam e a tela
       // avisava "não enxerga imagens" sobre modelo que enxerga. Ver
       // `lib/ai/pontos/capacidade-em-vigor.ts`.
       supports_vision: enxergaImagem({
-        provider: corpo.provider,
+        provider: modeloDaAssinatura ? "openai" : corpo.provider,
         modelId: corpo.model_id,
-        doCatalogo: modelo?.supports_vision ?? null,
+        doCatalogo:
+          corpo.provider === PROVEDOR_POR_ASSINATURA
+            ? modeloDaAssinatura?.supports_vision ?? null
+            : modelo?.supports_vision ?? null,
       }),
-      conhecido: modelo !== null,
+      conhecido: modeloConhecido,
     },
   });
   if (!validacao.ok) {
@@ -432,6 +602,8 @@ export async function PATCH(req: NextRequest): Promise<Response> {
     return fail("invalid_body", t("corpo inválido"), 422, { details: parsed.error.issues });
   }
   const corpo = parsed.data;
+  const desligado = await provedorDesligado(corpo.provider);
+  if (desligado) return desligado;
 
   const db = await createClient();
 
@@ -444,6 +616,11 @@ export async function PATCH(req: NextRequest): Promise<Response> {
     .eq("provider", corpo.provider)
     .eq("model_id", corpo.default_model)
     .maybeSingle();
+
+  const modeloDaAssinatura =
+    corpo.provider === PROVEDOR_POR_ASSINATURA
+      ? (await listarModelosDaAssinaturaOuVazio(org.orgId)).find((m) => m.model_id === corpo.default_model) ?? null
+      : null;
 
   // MAS A CONFERÊNCIA SÓ VALE SE HOUVER CATÁLOGO PARA CONFERIR. `ai_models` é
   // populada pela sincronização do catálogo; numa instalação recém-feita, ou
@@ -461,19 +638,23 @@ export async function PATCH(req: NextRequest): Promise<Response> {
   // instalação não tem como fazer, e travar a tela que existe justamente para
   // configurar isso.
   let avisos: string[] = [];
-  if (!modelo) {
-    const { data: algumDoProvedor } = await db
-      .from("ai_models")
-      .select("model_id")
-      .eq("provider", corpo.provider)
-      .limit(1)
-      .maybeSingle();
-    if (algumDoProvedor) {
-      return fail(
-        "modelo_desconhecido",
-        t(`"${corpo.default_model}" não está no catálogo de ${corpo.provider}`),
-        404,
-      );
+  const modeloConhecido =
+    corpo.provider === PROVEDOR_POR_ASSINATURA ? modeloDaAssinatura !== null : modelo !== null;
+  if (!modeloConhecido) {
+    if (corpo.provider !== PROVEDOR_POR_ASSINATURA) {
+      const { data: algumDoProvedor } = await db
+        .from("ai_models")
+        .select("model_id")
+        .eq("provider", corpo.provider)
+        .limit(1)
+        .maybeSingle();
+      if (algumDoProvedor) {
+        return fail(
+          "modelo_desconhecido",
+          t(`"${corpo.default_model}" não está no catálogo de ${corpo.provider}`),
+          404,
+        );
+      }
     }
     avisos = [
       t(
@@ -544,6 +725,231 @@ export async function PATCH(req: NextRequest): Promise<Response> {
     padrao: { provider: corpo.provider, defaultModel: corpo.default_model },
     avisos,
   });
+}
+
+const PROVEDOR_PERSONALIZADO = PROVEDOR_COM_ENDPOINT_PROPRIO;
+
+const corpoDoPost = z.object({
+  // Só o provedor personalizado: nos demais, a capacidade vem do catálogo
+  // sincronizado e a tela não oferece o controle.
+  provider: z
+    .string()
+    .min(1)
+    .refine(ehProvedorSuportado, {
+      message:
+        "provedor não suportado por esta instalação — escolha um da lista em Agente de IA → Provedores",
+    }),
+  model_id: z.string().min(1),
+  supports_vision: z.boolean(),
+});
+
+/**
+ * Declara se UM modelo do provedor personalizado enxerga imagens.
+ *
+ * ═══ Por que esta porta existe ════════════════════════════════════════════════
+ *
+ * O provedor personalizado (`custom`) é tratado como ROTEADOR pelo motor
+ * (`lib/agent-engine/edge/llm/capabilities.ts`): o CRM não adivinha capacidade
+ * pelo nome de um modelo que ele nunca viu. Quem decide, nesse caso, é a marca
+ * que o operador deu — e não havia NENHUM escritor dessa marca na tela, só o
+ * ajuste à mão no banco que a issue #5523 relata. Sem a marca, toda foto do
+ * cliente vira "[o cliente enviou uma mídia que não consegui interpretar]".
+ *
+ * ═══ A MARCA É DA ORGANIZAÇÃO, NÃO DO CATÁLOGO ══════════════════════════════
+ *
+ * `ai_models` é o catálogo da INSTALAÇÃO: uma linha ali vale para todas as
+ * empresas do clone. Com o provedor personalizado, cada empresa aponta o
+ * PRÓPRIO endpoint — "o modelo X aceita imagem" é um fato do gateway dela, e
+ * aceitar qualquer `model_id` no catálogo global ligaria a foto de todas as
+ * outras empresas num endpoint que ninguém verificou. (Além disso, uma linha
+ * nova em `ai_models` muda `escolherModeloNoCatalogo` e o padrão EFETIVO dos
+ * pontos que herdam o padrão da organização — medido pelo mantenedor.)
+ *
+ * Então a gravação é em `organizations.settings.llm.vision_models`, com o
+ * parser/escritor central em `lib/ai/pontos/visao-da-organizacao.ts`. Nenhuma
+ * linha de `ai_models` é criada, e o catálogo (e o padrão da organização)
+ * ficam exatamente como estavam.
+ *
+ * ═══ Guardas ═════════════════════════════════════════════════════════════════
+ *
+ * `admin`, como o PUT e o PATCH: mudar a capacidade errada tem o mesmo custo
+ * de trocar o modelo de um ponto — a foto deixa de ser lida em silêncio.
+ * O `provider` é restrito a `custom`: nos demais a capacidade vem do catálogo
+ * do fabricante, e aceitar a marca daqui criaria uma segunda verdade sobre a
+ * mesma pergunta (o defeito que o #524 já consertou).
+ *
+ * ═══ Só modelo CONFIGURADO ═══════════════════════════════════════════════════
+ *
+ * Antes de gravar a rota confere que o `model_id` é um modelo que esta
+ * organização de fato usa no provedor personalizado — binding de algum ponto,
+ * padrão da organização, linha existente no catálogo ou modelo anunciado pelo
+ * `/models` da credencial. Sem isso a porta viraria um cadastro livre de ids
+ * na configuração de IA da empresa, e um id digitado errado ficaria mudo para
+ * sempre (a marca nunca casaria com modelo nenhum).
+ *
+ * ═══ O que NÃO passa por aqui ════════════════════════════════════════════════
+ *
+ * `default_model` e binding continuam sendo escritos só pelo PATCH e pelo PUT.
+ * Esta rota mexe numa marca de capacidade, não na escolha de ninguém.
+ */
+export async function POST(req: NextRequest): Promise<Response> {
+  const supportDenied = await requireSupportWrite();
+  if (supportDenied) return supportDenied;
+
+  const authz = await requireRole("admin", { resource: "ai_providers" });
+  if (!authz.ok) return authz.response;
+  const t = (texto: string) => traduzir(texto, authz.user.idioma);
+  const { user, org } = authz;
+
+  const parsed = corpoDoPost.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    return fail("invalid_body", t("corpo inválido"), 422, { details: parsed.error.issues });
+  }
+  const corpo = parsed.data;
+
+  if (corpo.provider !== PROVEDOR_PERSONALIZADO) {
+    return fail(
+      "provedor_sem_capacidade_manual",
+      t(
+        "só o provedor personalizado declara se o modelo enxerga imagens — nos demais provedores a capacidade vem do catálogo sincronizado",
+      ),
+      422,
+    );
+  }
+  const desligado = await provedorDesligado(corpo.provider);
+  if (desligado) return desligado;
+
+  const admin = createAdminClient();
+
+  const configurado = await modeloConfiguradoNoPersonalizado(admin, org.orgId, corpo.model_id);
+  if (!configurado) {
+    return fail(
+      "modelo_nao_configurado",
+      // Placeholder em vez de template: `t()` com chave montada em runtime
+      // sairia sempre em português (a chave não existe no dicionário).
+      t(
+        "O modelo \"{modelo}\" não está configurado no provedor personalizado — escolha o modelo em um ponto ou no padrão antes de marcar a capacidade",
+      ).replace("{modelo}", corpo.model_id),
+      422,
+    );
+  }
+
+  const resultado = await gravarMarcaDeVisao({
+    admin,
+    orgId: org.orgId,
+    modelId: corpo.model_id,
+    enxerga: corpo.supports_vision,
+  });
+  if (!resultado.ok) {
+    // Mesma armadilha do PUT/PATCH: update que casa zero linhas volta como
+    // sucesso no PostgREST. A escrita por organização CONFIRMA a linha.
+    return fail("save_failed", t("nada foi gravado — verifique as permissões da organização"), 500);
+  }
+
+  void audit({
+    action: "ai.model_vision_updated",
+    organizationId: org.orgId,
+    actorUserId: user.id,
+    resourceType: "organization",
+    // A marca agora mora no jsonb da organização: não há id de linha de
+    // catálogo para carimbar aqui (`resource_id` é uuid).
+    resourceId: org.orgId,
+    metadata: {
+      provider: PROVEDOR_PERSONALIZADO,
+      model_id: corpo.model_id,
+      supports_vision: corpo.supports_vision,
+      // Onde a marca foi gravada — quem lê a auditoria vê o desenho, não só o
+      // efeito. A linha de `ai_models` não é tocada.
+      escopo: "organizacao",
+    },
+  });
+
+  // A resposta devolve a marca como ficou gravada. Quem traduz a lista na
+  // capacidade que o motor usa é o GET (via `enxergaImagem`), e é ele que a
+  // tela relê logo depois do POST — uma segunda régua otimista aqui só criaria
+  // um lugar a mais para divergir do que ficou no banco.
+  return ok({
+    modelo: {
+      provider: PROVEDOR_PERSONALIZADO,
+      model_id: corpo.model_id,
+      display_name: corpo.model_id,
+      supports_vision: corpo.supports_vision,
+      escopo: "organizacao",
+    },
+  });
+}
+
+/**
+ * O `model_id` é um modelo que ESTA organização usa no provedor personalizado?
+ *
+ * A pergunta não é "existe no catálogo": o caso da issue é justamente um modelo
+ * de gateway próprio que catálogo nenhum conhece. Também não é "existe em
+ * qualquer lugar": a marca é da organização, e aceitar um id que ela nunca
+ * apontou deixaria uma capacidade muda na configuração da empresa (marcar
+ * "enxerga" um modelo que nenhum ponto usa).
+ *
+ * Então as fontes são as que a tela consegue produzir para este provedor:
+ *
+ *  1. a linha já existente no catálogo (ajustes manuais de antes desta rota);
+ *  2. um ponto desta organização que já grava o par `custom` + `model_id`;
+ *  3. o padrão da organização, quando ele é `custom`;
+ *  4. os modelos que o `/models` da credencial do gateway anunciou no teste.
+ *
+ * Qualquer uma basta; nenhuma delas é inventável pela tela sem que o operador
+ * tenha apontado o modelo em algum lugar antes.
+ */
+async function modeloConfiguradoNoPersonalizado(
+  admin: ReturnType<typeof createAdminClient>,
+  orgId: string,
+  modelId: string,
+): Promise<boolean> {
+  const { data: noCatalogo } = await admin
+    .from("ai_models")
+    .select("model_id")
+    .eq("provider", PROVEDOR_PERSONALIZADO)
+    .eq("model_id", modelId)
+    .maybeSingle();
+  if (noCatalogo) return true;
+
+  const { data: noBinding } = await admin
+    .from("ai_purpose_bindings")
+    .select("purpose")
+    .eq("organization_id", orgId)
+    .eq("provider", PROVEDOR_PERSONALIZADO)
+    .eq("model_id", modelId)
+    .limit(1)
+    .maybeSingle();
+  if (noBinding) return true;
+
+  const { data: org } = await admin
+    .from("organizations")
+    .select("settings")
+    .eq("id", orgId)
+    .maybeSingle();
+  const llm = ((org?.settings as { llm?: { provider?: string; default_model?: string | null } } | null)
+    ?.llm ?? {}) as { provider?: string; default_model?: string | null };
+  if (llm.provider === PROVEDOR_PERSONALIZADO && llm.default_model === modelId) return true;
+
+  const { data: credenciais } = await admin
+    .from("ai_provider_credentials")
+    .select("models_available")
+    .eq("organization_id", orgId)
+    .eq("provider", PROVEDOR_PERSONALIZADO)
+    .eq("is_active", true);
+  return ((credenciais ?? []) as { models_available?: unknown }[]).some(
+    (c) => Array.isArray(c.models_available) && c.models_available.includes(modelId),
+  );
+}
+
+/**
+ * O Zod já recusou o provedor que o sistema não conhece; aqui cai o que ele
+ * conhece mas esta instalação desligou (a assinatura do ChatGPT, com o módulo
+ * `login_codex` fora). Sem isto, um PUT/PATCH direto gravava a assinatura num
+ * ponto ou no padrão que a tela nem oferece.
+ */
+async function provedorDesligado(provider: string): Promise<Response | null> {
+  if (!(await provedorDesligadoNaInstalacao(createAdminClient(), provider))) return null;
+  return fail("provedor_desligado", MENSAGEM_PROVEDOR_DESLIGADO, 422);
 }
 
 function instalacaoTemChaveDeIa(): boolean {
