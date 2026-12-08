@@ -1,7 +1,12 @@
+import { randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { connectWahaChannel, renomearSessaoParaOTeto } from "./connect-waha";
+import { proxyParaGravar } from "./proxy-de-saida";
 vi.mock("@/lib/audit", () => ({ audit: vi.fn() }));
+const mocks = vi.hoisted(() => ({ env: { AI_CRED_AES_KEY: "" } }));
+vi.mock("@/lib/env", () => ({ env: mocks.env }));
+mocks.env.AI_CRED_AES_KEY = randomBytes(32).toString("base64");
 const org = "20000000-0000-4000-8000-000000000001";
 const key = "20000000-0000-4000-8000-000000000002";
 const channel = { id: key, organization_id: org, waha_session_name: "owned", status: "STARTING", archived_at: null };
@@ -76,6 +81,31 @@ describe("conexão recuperável", () => {
     expect(f.transport.createSession).toHaveBeenNthCalledWith(2, "owned");
     expect(f.transport.startExistingSession).toHaveBeenNthCalledWith(2, "owned");
     expect(f.transport.deleteSession).not.toHaveBeenCalled();
+  });
+  it("o proxy do número chega ao corpo da criação, e sem proxy o corpo é o de sempre (#4916)", async () => {
+    const comProxy = fixture({ metadata: { proxy: proxyParaGravar({ scheme: "socks5", servidor: "1.1.1.1:1080", usuario: "u", senha: "s" }) } });
+    const resultado = await connectWahaChannel(comProxy.db, comProxy.db, comProxy.transport, comProxy.input);
+    expect(comProxy.transport.createSession).toHaveBeenCalledWith("owned", {
+      proxy: { scheme: "socks5", servidor: "1.1.1.1:1080", usuario: "u", senha: "s" },
+    });
+    // A senha é write-only: a resposta da criação não carrega o proxy.
+    expect(JSON.stringify(resultado)).not.toContain("senha");
+    expect(resultado.channel.metadata).not.toHaveProperty("proxy");
+    const semProxy = fixture();
+    await connectWahaChannel(semProxy.db, semProxy.db, semProxy.transport, semProxy.input);
+    // Sem proxy e sem acervo, a chamada continua SEM segundo argumento: a
+    // instalação que não usa o recurso não muda de comportamento.
+    expect(semProxy.transport.createSession).toHaveBeenCalledWith("owned");
+    // Proxy do CRM removido: `null` vai ao transporte para a sessão existente perdê-lo.
+    const removido = fixture({ metadata: { proxy_removido: true } });
+    await connectWahaChannel(removido.db, removido.db, removido.transport, removido.input);
+    expect(removido.transport.createSession).toHaveBeenCalledWith("owned", { proxy: null });
+  });
+  it("proxy gravado na rede interna é recusado na hora de usar: falha sem parar nem criar a sessão (#4916)", async () => {
+    const interno = fixture({ metadata: { proxy: proxyParaGravar({ scheme: "http", servidor: "10.0.0.1:3128", usuario: null, senha: null }) } });
+    await expect(connectWahaChannel(interno.db, interno.db, interno.transport, { ...interno.input, restart: true })).rejects.toThrow();
+    expect(interno.transport.stopSession).not.toHaveBeenCalled();
+    expect(interno.transport.createSession).not.toHaveBeenCalled();
   });
   it("sessão já existente não é propriedade de compensação da chamada", async () => {
     const f = fixture(); f.transport.createSession.mockResolvedValue({ created: false, session: { name: "owned", status: "STOPPED" } });
@@ -224,6 +254,18 @@ describe("I1: conectar/reativar ressincroniza o filtro de grupos", () => {
   });
 });
 
+describe("limite de números do plano", () => {
+  it("⭐ o PT402 da reserva sobe CRU — a rota precisa da mensagem com o número", async () => {
+    // O gatilho de canais (spec cobrança §5) recusa de dentro de
+    // `fn_reserve_channel_connection`. Embrulhado em ChannelConnectionError, o
+    // número se perdia e a tela dizia "Não foi possível concluir a conexão".
+    const f = fixture();
+    const recusa = { code: "PT402", message: "limite_do_plano:canais:1" };
+    vi.mocked(f.db.rpc).mockImplementationOnce((async () => ({ data: null, error: recusa })) as never);
+    await expect(connectWahaChannel(f.db, f.db, f.transport, f.input)).rejects.toBe(recusa);
+    expect(f.transport.createSession).not.toHaveBeenCalled();
+  });
+});
 
 describe("a opção por conexão do acervo (#999)", () => {
   it("pede o store na criação SÓ quando o canal tem a opção ligada", async () => {
