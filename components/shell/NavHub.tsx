@@ -22,8 +22,13 @@ interface NavHubProps {
    * módulo desligado — o clique dava 404 (revisão do #1573, B1).
    */
   modulosLigados: readonly ModuloOpcional[];
-  /** Capacidades que a organização ligou. Ausente = o hub não filtra por capacidade. */
-  capacidadesLigadas?: readonly CapacidadeDaOrganizacao[];
+  /**
+   * Capacidades que a organização ligou. OBRIGATÓRIO pelo mesmo motivo de
+   * `modulosLigados`: opcional, o hub da Análise não a passava e mostrava a porta
+   * de Honorários a uma empresa que o desligou — o clique dava 404 (prova de tela
+   * do #5811).
+   */
+  capacidadesLigadas: readonly CapacidadeDaOrganizacao[];
   group: NavGroupId;
   isPlatformAdmin: boolean;
   role: Role | null;
@@ -180,7 +185,9 @@ export function NavHub({
           ) : (
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
               {extensionGuides.flatMap((guide) =>
-                guide.manifest.contributions.crm_cards.map((contribution) => {
+                // `?? []`: módulo de DADOS não contribui card; ele aparece na ficha do contato,
+                // não no hub. Sem a guarda, o hub quebraria ao encontrar um instalado.
+                (guide.manifest.contributions.crm_cards ?? []).map((contribution) => {
                   const Icon = EXTENSION_ICONS[contribution.icon];
                   const compact = guide.configuration.density === "compact";
                   return (
