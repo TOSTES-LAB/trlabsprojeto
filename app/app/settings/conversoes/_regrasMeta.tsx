@@ -17,7 +17,15 @@ import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import {
+  erroDaEscolha,
+  escolhaInicial,
+  paraPayload,
+  type EscolhaDosIdentificadores,
+} from "@/lib/conversoes/escolha-dos-identificadores";
+import {
   EVENTOS_DA_META,
+  EVENTOS_DE_ETAPA_NO_CANAL,
+  eventoDaEtapaTemSaida,
   eventoRecomendadoParaMeta,
   rotuloDoEventoDaMeta,
   type EventoDaMeta,
@@ -26,11 +34,18 @@ import {
 import { traduzir } from "@/lib/i18n/dicionario";
 import type { Idioma } from "@/lib/i18n/idiomas";
 
+import { EscolhaDosDadosDaEtapa, mensagemDaEscolha } from "./_identificadoresDaEtapa";
 import type { EtapaAberta } from "./_regrasGoogle";
 
 interface Rascunho {
   enabled: boolean;
   metaEvent: EventoDaMeta;
+  /**
+   * Quais dados do contato esta etapa manda (#5391) e qual é o mínimo para o
+   * evento sair. Nasce do que está gravado — sem regra, do padrão da
+   * plataforma, que é o payload de hoje.
+   */
+  escolha: EscolhaDosIdentificadores;
 }
 
 const ERRO_EM_PORTUGUES: Record<string, string> = {
@@ -47,10 +62,17 @@ export function RegrasDeConversaoMeta({
   etapas,
   regras,
   idioma,
+  conexaoDireta,
 }: {
   etapas: EtapaAberta[];
   regras: RegraDeConversaoMeta[];
   idioma: Idioma;
+  /**
+   * A organização tem linha de conexão direta com a Meta. Sem ela, o único
+   * caminho do evento é o canal da conversa — e é isso que decide o aviso de
+   * `eventoDaEtapaTemSaida`.
+   */
+  conexaoDireta: boolean;
 }) {
   const t = (texto: string) => traduzir(texto, idioma);
   const router = useRouter();
@@ -62,8 +84,16 @@ export function RegrasDeConversaoMeta({
       etapas.map((e) => {
         const r = porEtapa.get(e.id);
         const rascunho: Rascunho = r
-          ? { enabled: r.enabled, metaEvent: r.metaEvent }
-          : { enabled: false, metaEvent: eventoRecomendadoParaMeta(e.nome) ?? "LeadSubmitted" };
+          ? {
+              enabled: r.enabled,
+              metaEvent: r.metaEvent,
+              escolha: escolhaInicial("meta", r),
+            }
+          : {
+              enabled: false,
+              metaEvent: eventoRecomendadoParaMeta(e.nome, conexaoDireta) ?? "LeadSubmitted",
+              escolha: escolhaInicial("meta", null),
+            };
         return [e.id, rascunho];
       }),
     ) as Record<string, Rascunho>;
@@ -80,9 +110,9 @@ export function RegrasDeConversaoMeta({
     setRascunhos((atual) => {
       const novo = { ...atual };
       for (const e of etapas) {
-        const sugestao = eventoRecomendadoParaMeta(e.nome);
+        const sugestao = eventoRecomendadoParaMeta(e.nome, conexaoDireta);
         if (!sugestao) continue;
-        novo[e.id] = { enabled: true, metaEvent: sugestao };
+        novo[e.id] = { ...novo[e.id]!, enabled: true, metaEvent: sugestao };
       }
       return novo;
     });
@@ -90,11 +120,26 @@ export function RegrasDeConversaoMeta({
   }
 
   function salvar() {
+    // A escolha inválida não vira payload: exigir o que a etapa não envia é a
+    // regra impossível, e a action a recusaria com um erro de API na cara de
+    // quem só marcou duas caixas. O aviso fica na etapa, no lugar do erro.
+    for (const e of etapas) {
+      const motivo = erroDaEscolha("meta", rascunhos[e.id]!.escolha);
+      if (motivo) {
+        toast.error(mensagemDaEscolha(motivo, idioma));
+        return;
+      }
+    }
     startTransition(async () => {
       const resultado = await salvarRegrasDeConversaoMeta(
         etapas.map((e) => {
           const r = rascunhos[e.id]!;
-          return { stage_id: e.id, enabled: r.enabled, meta_event: r.metaEvent };
+          return {
+            stage_id: e.id,
+            enabled: r.enabled,
+            meta_event: r.metaEvent,
+            ...paraPayload("meta", r.escolha),
+          };
         }),
       );
       if (resultado.ok) {
@@ -138,6 +183,8 @@ export function RegrasDeConversaoMeta({
       <ul className="flex flex-col gap-3">
         {etapas.map((e) => {
           const r = rascunhos[e.id]!;
+          const motivo = erroDaEscolha("meta", r.escolha);
+          const erroDosDados = motivo ? mensagemDaEscolha(motivo, idioma) : null;
           return (
             <li key={e.id} className="rounded-md border p-4" data-testid={`regra-meta-${e.id}`}>
               <div className="flex items-center justify-between gap-3">
@@ -171,7 +218,60 @@ export function RegrasDeConversaoMeta({
                       </option>
                     ))}
                   </select>
+                  {r.metaEvent === "LeadSubmitted" && (
+                    <p className="text-xs text-amber-700 dark:text-amber-300">
+                      {t(
+                        "Leads de anúncio Click-to-WhatsApp elegíveis já informam o nascimento. Esta regra informa separadamente a entrada nesta etapa.",
+                      )}
+                    </p>
+                  )}
                 </div>
+              )}
+
+              {/* #5391: quais dados a etapa manda, e qual é o mínimo para o
+                  evento sair. A escolha mora na regra da etapa, não na regra
+                  da plataforma: cada etapa tem o seu público e o seu clique. */}
+              <EscolhaDosDadosDaEtapa
+                plataforma="meta"
+                escolha={r.escolha}
+                onChange={(escolha) => mudar(e.id, { escolha })}
+                idioma={idioma}
+                idBase={`meta-${e.id}`}
+                pausada={!r.enabled}
+              />
+              {erroDosDados && (
+                <p
+                  role="alert"
+                  data-testid={`aviso-dados-meta-${e.id}`}
+                  className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm"
+                >
+                  {erroDosDados}
+                </p>
+              )}
+
+              {/*
+                #2457: o aviso sai NO ATO da escolha, e não dias depois, no
+                Histórico. A lista é `EVENTOS_DE_ETAPA_NO_CANAL` — a mesma que o
+                envio e o texto da pendência usam —, então a tela nunca oferece
+                um evento que o envio recusa nem se cala sobre um que ele aceita.
+                A compra não entra: não é opção de etapa.
+              */}
+              {r.enabled && !eventoDaEtapaTemSaida(r.metaEvent, conexaoDireta) && (
+                <p
+                  role="alert"
+                  data-testid={`aviso-evento-fora-do-canal-${e.id}`}
+                  className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm"
+                >
+                  {t(
+                    "Este evento não sai pelo canal da conversa. Para esta etapa, escolha um destes",
+                  )}
+                  {" — "}
+                  {EVENTOS_DE_ETAPA_NO_CANAL.map((evento) => t(rotuloDoEventoDaMeta(evento))).join(
+                    ", ",
+                  )}
+                  {" — "}
+                  {t("ou configure a conexão direta da Meta no formulário acima.")}
+                </p>
               )}
             </li>
           );
