@@ -4,6 +4,9 @@ import * as Sentry from "@sentry/nextjs";
 import { useEffect, useState } from "react";
 
 import { copyToClipboard } from "@/lib/clipboard";
+import { traduzir } from "@/lib/i18n/dicionario";
+import { IDIOMA_PADRAO, idiomaDelNavegador, type Idioma } from "@/lib/i18n/idiomas";
+import { IDIOMAS_VISIVEIS } from "@/lib/i18n/registro";
 
 export default function GlobalError({
   error,
@@ -14,6 +17,13 @@ export default function GlobalError({
 }) {
   const [eventId, setEventId] = useState<string | undefined>(undefined);
   const [copied, setCopied] = useState(false);
+  // Parte do padrão (igual ao do servidor) e ajusta depois de montar, para não
+  // quebrar a hidratação do único componente que não pode falhar.
+  const [idioma, setIdioma] = useState<Idioma>(IDIOMA_PADRAO);
+
+  useEffect(() => {
+    setIdioma(idiomaDelNavegador(navigator.languages ?? [navigator.language]));
+  }, []);
 
   useEffect(() => {
     const id = Sentry.captureException(error);
@@ -23,7 +33,7 @@ export default function GlobalError({
   const displayId = eventId ?? error.digest ?? "—";
 
   return (
-    <html lang="pt-BR">
+    <html lang={idioma}>
       <body
         style={{
           margin: 0,
@@ -49,11 +59,47 @@ export default function GlobalError({
             textAlign: "center",
           }}
         >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "flex-end",
+              gap: "0.25rem",
+              marginBottom: "0.75rem",
+            }}
+          >
+            {IDIOMAS_VISIVEIS.map(({ codigo, rotuloCurto }) => {
+              const ativo = idioma === codigo;
+              return (
+                <button
+                  key={codigo}
+                  type="button"
+                  onClick={() => setIdioma(codigo)}
+                  aria-pressed={ativo}
+                  style={{
+                    padding: "0.2rem 0.5rem",
+                    fontSize: "0.75rem",
+                    borderRadius: 4,
+                    border: "1px solid",
+                    borderColor: ativo ? "#1c1917" : "#e7e5e4",
+                    background: ativo ? "#1c1917" : "white",
+                    color: ativo ? "white" : "#57534e",
+                    cursor: "pointer",
+                    fontWeight: ativo ? 600 : 400,
+                  }}
+                >
+                  {rotuloCurto}
+                </button>
+              );
+            })}
+          </div>
           <h1 style={{ fontSize: "1.5rem", margin: "0 0 0.5rem", fontWeight: 600 }}>
-            Algo deu errado
+            {traduzir("Algo deu errado", idioma)}
           </h1>
           <p style={{ color: "#57534e", margin: "0 0 1.5rem" }}>
-            Tente novamente em instantes. Se persistir, contate o suporte com o ID abaixo.
+            {traduzir(
+              "Tente novamente em instantes. Se persistir, contate o suporte com o ID abaixo.",
+              idioma,
+            )}
           </p>
           <div
             style={{
@@ -87,7 +133,7 @@ export default function GlobalError({
                 cursor: "pointer",
               }}
             >
-              {copied ? "Copiado!" : "Copiar ID"}
+              {copied ? traduzir("Copiado!", idioma) : traduzir("Copiar ID", idioma)}
             </button>
             <button
               type="button"
@@ -101,7 +147,7 @@ export default function GlobalError({
                 cursor: "pointer",
               }}
             >
-              Tentar de novo
+              {traduzir("Tentar de novo", idioma)}
             </button>
           </div>
         </div>
