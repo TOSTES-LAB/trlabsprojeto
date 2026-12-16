@@ -10,7 +10,7 @@
  * ─── O que cada caso fecha ──────────────────────────────────────────────────
  *
  * - alíneas preenchidas pelo RESPONSÁVEL (a, c, d) saem de
- *   `organizations.settings.art15`, com "não informado pelo controlador" onde
+ *   `organizations.settings.art15`, com "não informado pelo <papel do país>" (#2344) onde
  *   ele deixou em branco — mentir numa alínea exigida é pior que imprimi-la
  *   vazia;
  * - a alínea f) sai do `autoridadeDeSupervisao` do PERFIL do país (CNPD em
@@ -26,87 +26,37 @@
  *   entrega a promessa e não a cópia. As outras seções têm teto de linhas: o
  *   relatório não diz "completa", e as que bateram no teto vêm em
  *   `secoes_no_limite`;
- * - o Brasil continua SEM a seção e SEM chave nova no `data.json`, que é o
- *   que os fixtures de `lgpd-brasil-antes-do-doc88/` cobrem byte a byte.
+ * - o Brasil continua SEM a seção do art. 15.º, e desde o doc 110 (2A) recebe
+ *   no `data.json` as mesmas `messages_completas` e `secoes_no_limite` — o
+ *   resto dele os fixtures de `lgpd-brasil-antes-do-doc88/` cobrem byte a byte.
  */
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
-const banco = vi.hoisted(() => ({
+const mock = vi.hoisted(() => ({ admin: vi.fn() }));
+const banco = {
   org: {} as Record<string, unknown>,
   mensagens: [] as Array<Record<string, unknown>>,
   agentes: [] as Array<Record<string, unknown>>,
   conversas: [] as Array<Record<string, unknown>>,
-}));
+};
 
+vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: mock.admin }));
 vi.mock("@sentry/nextjs", () => ({ captureMessage: vi.fn() }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 vi.mock("@/lib/email/roteador", () => ({
   sendEmail: vi.fn(async () => ({ ok: true, id: "m1" })),
 }));
 
-/**
- * Banco falso com paginação de verdade: `limit` e `range` cortam a lista, e o
- * `head: true` da contagem devolve `count`. Sem isso a cópia das mensagens do n.º 3
- * passaria num mock que devolve tudo para qualquer pergunta — o teste mediria
- * o mock, não o laço de paginação.
- */
-vi.mock("@/lib/supabase/admin", () => {
-  const linhas = (tabela: string): Array<Record<string, unknown>> =>
-    tabela === "organizations"
-      ? [banco.org]
-      : tabela === "messages"
-        ? banco.mensagens
-        : tabela === "ai_agents"
-          ? banco.agentes
-          : tabela === "conversations"
-            ? banco.conversas
-            : [];
-  const de = (tabela: string) => {
-    const rows = linhas(tabela);
-    const estado = { offset: 0, size: undefined as number | undefined, head: false };
-    const q: Record<string, unknown> = {
-      select: (_cols: string, opts?: { head?: boolean }) => {
-        estado.head = Boolean(opts?.head);
-        return q;
-      },
-      eq: () => q,
-      in: () => q,
-      or: () => q,
-      order: () => q,
-      limit: (n: number) => {
-        estado.size = n;
-        return q;
-      },
-      range: (a: number, b: number) => {
-        estado.offset = a;
-        estado.size = b - a + 1;
-        return q;
-      },
-      maybeSingle: async () => ({ data: rows[0] ?? null, error: null }),
-      single: async () => ({ data: rows[0] ?? null, error: null }),
-      then: (ok: (v: unknown) => unknown, ko: (e: unknown) => unknown) => {
-        const fatia =
-          estado.size === undefined ? rows : rows.slice(estado.offset, estado.offset + estado.size);
-        return Promise.resolve({
-          data: estado.head ? [] : fatia,
-          error: null,
-          count: rows.length,
-        }).then(ok, ko);
-      },
-    };
-    return q;
-  };
-  return {
-    createAdminClient: () => ({ from: de, rpc: async () => ({ data: null, error: null }) }),
-  };
-});
-
 import { PERFIS_DO_PAIS, perfilDoPais, type PerfilDoPais } from "@/lib/legal/perfil-do-pais";
 import { sendEmail } from "@/lib/email/roteador";
 import { sendExportEmail } from "@/lib/lgpd/email-delivery";
 import { collectExportData, type ExportPayload } from "@/lib/lgpd/export-collector";
 import { LgpdExportPdf } from "@/lib/lgpd/pdf-renderer";
+import { clienteEmMemoria } from "@/tests/helpers/coletor-em-memoria";
+
+/** De quem é o pedido: o falso aplica os filtros do coletor, então as linhas dizem de quem são. */
+const DO_TITULAR = { organization_id: "org-1", contact_id: "c1" };
 
 /** 120 mensagens: passa de `RECENT_MESSAGES_LIMIT` (100) e é menos que a página. */
 const TOTAL_MENSAGENS = 120;
@@ -121,6 +71,7 @@ const SETTINGS_PREENCHIDO = {
 
 function org(country: string | null, settings?: unknown) {
   banco.org = {
+    id: "org-1",
     legal_name: "Clínica Bem Viver, Lda.",
     display_name: "Bem Viver",
     dpo_email: "dpo@bv.test",
@@ -131,7 +82,18 @@ function org(country: string | null, settings?: unknown) {
 }
 
 beforeEach(() => {
+  mock.admin.mockReturnValue(
+    clienteEmMemoria({
+      linhas: () => ({
+        organizations: [banco.org],
+        messages: banco.mensagens,
+        ai_agents: banco.agentes,
+        conversations: banco.conversas,
+      }),
+    }),
+  );
   banco.mensagens = Array.from({ length: TOTAL_MENSAGENS }, (_, i) => ({
+    ...DO_TITULAR,
     id: `m${i}`,
     conversation_id: "cv1",
     direction: i % 2 === 0 ? "inbound" : "outbound",
@@ -161,6 +123,7 @@ afterEach(() => {
 
 function agente(campos: Record<string, unknown>): Record<string, unknown> {
   return {
+    organization_id: "org-1",
     kind: "mcp_agent",
     is_active: false,
     operation_mode: "automatic",
@@ -246,20 +209,29 @@ describe("art. 15.º, n.º 1 — alínea a alínea no PDF", () => {
   it("Portugal: sem o responsável preencher, cada alínea diz que não foi informada", async () => {
     const payload = await coleta("PT");
     const tudo = pdf(payload);
-    expect(tudo.match(/não informado pelo controlador/g), "as 3 alíneas vazias").toHaveLength(3);
+    // O vazio repete o nome que a lei DO PAÍS dá ao papel (#2344): em Portugal
+    // a alínea fala em "responsável pelo tratamento", não no controlador da LGPD.
+    expect(
+      tudo.match(/não informado pelo responsável pelo tratamento/g),
+      "as 3 alíneas vazias",
+    ).toHaveLength(3);
+    expect(tudo, "o vazio de Portugal não usa o vocabulário brasileiro").not.toContain(
+      "não informado pelo controlador",
+    );
     // O vazio não pode virar mentira: nenhuma finalidade inventada.
     expect(tudo).not.toContain("Atendimento ao cliente");
   });
 
-  it("Brasil: sem a seção do art. 15.º no PDF e sem chave nova no data.json", async () => {
+  it("Brasil: sem a seção do art. 15.º no PDF; o data.json leva todas as mensagens (doc 110, 2A)", async () => {
     const payload = await coleta(null, SETTINGS_PREENCHIDO);
     expect(payload.art15).toBeUndefined();
-    expect(payload.messages_completas).toBeUndefined();
     const tudo = pdf(payload);
     expect(tudo).not.toContain("art. 15.º, n.º 1");
     expect(tudo).not.toContain("CNPD");
+    expect(tudo, "o PDF brasileiro não cita a ressalva").not.toContain("secoes_no_limite");
     expect(Object.keys(payload)).not.toContain("art15");
-    expect(Object.keys(payload)).not.toContain("messages_completas");
+    expect(payload.messages_recent).toHaveLength(100);
+    expect(payload.messages_completas, "o Brasil ficou no recorte de 100").toHaveLength(TOTAL_MENSAGENS);
   });
 
   it("país sem citação revisada não herda a lista do RGPD nem a CNPD de Portugal", async () => {
@@ -317,16 +289,18 @@ describe("art. 15.º, n.º 1, al. h) — só o que o sistema sabe", () => {
 
 describe("art. 15.º, n.º 3 — a cópia", () => {
   it("o data.json declara as seções que bateram no teto de linhas", async () => {
-    banco.conversas = Array.from({ length: 500 }, (_, i) => ({ id: `cv${i}`, is_group: false }));
+    const conversa = (id: string) => ({ ...DO_TITULAR, id, is_group: false });
+    banco.conversas = Array.from({ length: 500 }, (_, i) => conversa(`cv${i}`));
     const cheio = await coleta("PT");
     expect(cheio.secoes_no_limite).toEqual(["conversations"]);
 
-    banco.conversas = [{ id: "cv1", is_group: false }];
+    banco.conversas = [conversa("cv1")];
     const folgado = await coleta("PT");
     expect(folgado.secoes_no_limite, "nenhuma seção no teto é lista vazia, não ausência").toEqual([]);
 
-    // Brasil: a chave não existe (byte a byte do doc 88).
-    expect(Object.keys(await coleta(null))).not.toContain("secoes_no_limite");
+    // Brasil: o mesmo aviso desde o doc 110 (2A).
+    banco.conversas = Array.from({ length: 500 }, (_, i) => conversa(`cv${i}`));
+    expect((await coleta(null)).secoes_no_limite).toEqual(["conversations"]);
   });
 
   it("o data.json leva TODAS as mensagens, contra as 100 do recorte do PDF", async () => {
