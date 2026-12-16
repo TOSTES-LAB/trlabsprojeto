@@ -23,20 +23,99 @@ import { apiClient } from "@/lib/api/client";
 import { canalDesativado } from "@/lib/channels/desativado";
 import { useT } from "@/hooks/i18n/useT";
 import { ChannelAiAccess } from "./ChannelAiAccess";
+import { FunilDeEntradaDoNumero } from "./FunilDeEntradaDoNumero";
+import { RenomearConexao } from "./RenomearConexao";
 
+type Webhook = {
+  status:
+    | "alinhado"
+    | "webhook_desalinhado"
+    | "webhook_sem_assinatura"
+    | "webhook_desligado"
+    | "webhook_nao_verificado";
+  motivo:
+    "origem_diferente" | "assinatura_ausente" | "assinatura_desligada" | "leitura_falhou" | null;
+  origem_registrada: string | null;
+  origem_atual: string;
+  pode_ressincronizar: boolean;
+};
 type Account = {
   id: string;
   platform: string;
   username: string;
   active: boolean;
   inbox_supported: boolean;
-  channel: { id: string; status: string; metadata?: Record<string, unknown> | null } | null;
+  channel: {
+    id: string;
+    status: string;
+    /**
+     * O status que o cartão MOSTRA. `status` continua sendo a coluna do banco
+     * (é ela que deixa o envio sair); quando a assinatura do webhook está no
+     * domínio antigo, este campo diz `WEBHOOK_DESALINHADO` (#2863).
+     */
+    status_efetivo?: string;
+    webhook?: Webhook | null;
+    display_name: string | null;
+    metadata?: Record<string, unknown> | null;
+  } | null;
+};
+/**
+ * O nome que alguém DIGITOU em Renomear, ou nada. A conexão nasce com
+ * `${rede} · ${usuario}` (lib/channels/social/store.ts), e esse nome de nascença
+ * não vira título: os cartões que ninguém renomeou seguem mostrando o usuário.
+ */
+function nomeInterno(account: Account): string | null {
+  const rotulo = account.channel?.display_name;
+  return rotulo && rotulo !== `${account.platform} · ${account.username}` ? rotulo : null;
+}
+/**
+ * O que o cartão mostra no lugar de "Recebimento configurado" quando a
+ * assinatura do webhook não aponta para o endereço atual (#2863).
+ *
+ * Cada ramo é literal de propósito: a chave do dicionário existe escrita no
+ * código, e a cerca de i18n a cobra em espanhol. O `motivo` que vem da rota é
+ * valor de wire — quem escolhe a frase é este componente.
+ */
+function AvisoDoWebhook({ webhook }: { webhook: Webhook }) {
+  const t = useT();
+  if (webhook.status === "alinhado") return null;
+  const frase =
+    webhook.status === "webhook_desalinhado"
+      ? t(
+          "O webhook deste canal está registrado em {registrado} e a instalação agora responde em {atual}. As mensagens novas não chegam até a assinatura ser atualizada.",
+        )
+          .replace("{registrado}", webhook.origem_registrada ?? "")
+          .replace("{atual}", webhook.origem_atual)
+      : webhook.status === "webhook_sem_assinatura"
+        ? t(
+            "Não existe assinatura de webhook no provedor para este canal, então as mensagens novas não chegam. Não é possível ressincronizar pela tela: refaça a conexão do canal.",
+          )
+        : webhook.status === "webhook_desligado"
+          ? t(
+              "O provedor desativou o webhook deste canal. As mensagens novas não chegam até a assinatura ser reativada no painel do provedor.",
+            )
+          : t(
+              "Não foi possível verificar o endereço do webhook deste canal agora. Confira novamente em instantes.",
+            );
+  return (
+    <p role="alert" className="rounded-md border border-destructive p-3 text-sm text-destructive">
+      {frase}
+    </p>
+  );
+}
+
+type Orphaned = {
+  channel_id: string;
+  account_id: string;
+  display_name: string | null;
+  status: string;
 };
 type State = {
   label: string;
   configured: boolean;
   networks: { id: string; label: string; inbox: boolean }[];
   accounts: Account[];
+  orphaned_channels: Orphaned[];
 };
 export function RedesSociaisClient() {
   const t = useT();
@@ -57,6 +136,8 @@ export function RedesSociaisClient() {
   const [removing, setRemoving] = useState<{ account: Account; removeAccount: boolean } | null>(
     null,
   );
+  const [excluding, setExcluding] = useState<Orphaned | null>(null);
+  const [confirmandoDesvincular, setConfirmandoDesvincular] = useState(false);
   const load = () => query.refetch();
   async function togglePausado(account: Account) {
     if (!account.channel) return;
@@ -71,6 +152,41 @@ export function RedesSociaisClient() {
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Não foi possível mudar o estado do canal.");
+    } finally {
+      setBusy(null);
+    }
+  }
+  async function excluirOrfao(orfao: Orphaned) {
+    setBusy(orfao.channel_id);
+    setError(null);
+    try {
+      // A ação disconnect, não o DELETE de channel-sessions: só ela apaga a
+      // assinatura de webhook no provedor (pelo id ou pela URL, #2412). A
+      // assinatura é por chave, então sobreviveria à linha e entregaria num 404.
+      await apiClient.post("/api/v1/channels/social", {
+        action: "disconnect",
+        account_id: orfao.account_id,
+        remove_account: false,
+      });
+      toast.success(t("Canal excluído. A lista atualiza sem a linha órfã."));
+      setExcluding(null);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Não foi possível excluir o canal.");
+    } finally {
+      setBusy(null);
+    }
+  }
+  async function desvincularPerfil() {
+    setBusy("unlink");
+    setError(null);
+    try {
+      await apiClient.post("/api/v1/channels/social", { action: "unlink" });
+      toast.success(t("Perfil desvinculado. Dá para vincular outro perfil."));
+      setConfirmandoDesvincular(false);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Não foi possível desvincular o perfil.");
     } finally {
       setBusy(null);
     }
@@ -97,6 +213,15 @@ export function RedesSociaisClient() {
               ? "Conexão verificada"
               : "A conexão precisa de atenção",
         }));
+      } else if (body.action === "resync") {
+        toast.success(
+          t(
+            result.data.resynced
+              ? "Webhook ressincronizado com o endereço atual."
+              : "O webhook já apontava para este endereço.",
+          ),
+        );
+        await load();
       } else if (body.action === "disconnect") {
         toast.success(
           t(body.remove_account ? "Conta desconectada." : "Conta removida do atendimento."),
@@ -173,6 +298,11 @@ export function RedesSociaisClient() {
             <p className="text-xs text-muted-foreground">
               {t("A chave fica cifrada no servidor e não é exibida novamente.")}
             </p>
+            <p className="text-xs text-muted-foreground">
+              {t(
+                "Salvar atualiza a chave em todos os canais deste perfil, inclusive os arquivados.",
+              )}
+            </p>
           </div>
           <Button
             disabled={!!busy || key.trim().length < 8}
@@ -247,21 +377,45 @@ export function RedesSociaisClient() {
             {state.accounts.map((account) => (
               <Card key={account.id} className="flex flex-col gap-3 p-4">
                 <div className="flex items-start justify-between gap-3">
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
                       {state.networks.find((n) => n.id === account.platform)?.label ??
                         account.platform}
                     </p>
-                    <h3 className="font-semibold">{account.username}</h3>
+                    <h3 className="font-semibold">{nomeInterno(account) || account.username}</h3>
+                    {nomeInterno(account) && nomeInterno(account) !== account.username && (
+                      <p className="text-xs text-muted-foreground">{account.username}</p>
+                    )}
                   </div>
-                  <Badge variant={account.active ? "secondary" : "outline"}>
-                    {account.active ? t("Vinculada") : t("Reconectar")}
-                  </Badge>
-                  {account.channel && canalDesativado(account.channel.metadata) && (
-                    <Badge variant="neutral">{t("Pausado")}</Badge>
-                  )}
+                  {/* Os selos quebram linha: com o de webhook, a 375 px a linha alargava o cartão. */}
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <Badge variant={account.active ? "secondary" : "outline"}>
+                      {account.active ? t("Vinculada") : t("Reconectar")}
+                    </Badge>
+                    {account.channel && canalDesativado(account.channel.metadata) && (
+                      <Badge variant="neutral">{t("Pausado")}</Badge>
+                    )}
+                    {account.channel?.webhook && account.channel.webhook.status !== "alinhado" && (
+                      <Badge variant="destructive">
+                        {account.channel.webhook.status === "webhook_desalinhado"
+                          ? t("Webhook desalinhado")
+                          : account.channel.webhook.status === "webhook_sem_assinatura"
+                            ? t("Webhook sem assinatura")
+                            : account.channel.webhook.status === "webhook_desligado"
+                              ? t("Webhook desligado")
+                              : t("Webhook não verificado")}
+                      </Badge>
+                    )}
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  {account.channel && (
+                    <RenomearConexao
+                      channelId={account.channel.id}
+                      currentName={account.channel.display_name}
+                      onSaved={load}
+                    />
+                  )}
                   <Button
                     variant="outline"
                     disabled={!!busy}
@@ -298,6 +452,26 @@ export function RedesSociaisClient() {
                   )}
                   {account.channel && (
                     <Button
+                      variant={
+                        account.channel.webhook?.status === "webhook_desalinhado"
+                          ? "default"
+                          : "outline"
+                      }
+                      disabled={
+                        !!busy ||
+                        (account.channel.webhook != null &&
+                          account.channel.webhook.status !== "alinhado" &&
+                          !account.channel.webhook.pode_ressincronizar)
+                      }
+                      onClick={() =>
+                        void perform(account.id, { action: "resync", account_id: account.id })
+                      }
+                    >
+                      {t("Ressincronizar webhook")}
+                    </Button>
+                  )}
+                  {account.channel && (
+                    <Button
                       variant="outline"
                       disabled={!!busy}
                       onClick={() => setRemoving({ account, removeAccount: false })}
@@ -320,14 +494,21 @@ export function RedesSociaisClient() {
                 )}
                 {account.channel ? (
                   <>
-                    <p className="text-sm">
-                      {account.channel.status === "WORKING"
-                        ? t("Recebimento configurado. Novas mensagens entram na caixa de entrada.")
-                        : t(
-                            "O recebimento precisa de atenção. Confira a conexão antes de atender.",
-                          )}
-                    </p>
-                    <ChannelAiAccess channelId={account.channel.id} phoneTesting={false} />
+                    {account.channel.webhook && account.channel.webhook.status !== "alinhado" ? (
+                      <AvisoDoWebhook webhook={account.channel.webhook} />
+                    ) : (
+                      <p className="text-sm">
+                        {account.channel.status === "WORKING"
+                          ? t(
+                              "Recebimento configurado. Novas mensagens entram na caixa de entrada.",
+                            )
+                          : t(
+                              "O recebimento precisa de atenção. Confira a conexão antes de atender.",
+                            )}
+                      </p>
+                    )}
+                    <ChannelAiAccess channelId={account.channel.id} phoneTesting={false} socialTesting={account.inbox_supported} />
+                    {account.inbox_supported && <FunilDeEntradaDoNumero channelId={account.channel.id} />}
                   </>
                 ) : (
                   <p className="text-xs text-muted-foreground">
@@ -346,9 +527,82 @@ export function RedesSociaisClient() {
           {state.accounts.length === 0 && (
             <p>{t("Nenhuma conta conectada neste perfil. Autorize uma rede para começar.")}</p>
           )}
-          <Button variant="ghost" className="self-start" onClick={() => setEditing(!editing)}>
-            {t("Alterar credencial")}
-          </Button>
+          {(state.orphaned_channels ?? []).length > 0 && (
+            <Card className="space-y-3 border-destructive p-4">
+              <h3 className="font-semibold">{t("Canais sem conta no perfil")}</h3>
+              <p className="text-sm text-muted-foreground">
+                {t(
+                  "Estas conexões apontam para contas que saíram do perfil no provedor (por exemplo, conta removida e recriada por lá). Exclua a linha órfã para fechar o aviso.",
+                )}
+              </p>
+              {(state.orphaned_channels ?? []).map((orfao) => (
+                <div
+                  key={orfao.channel_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3"
+                >
+                  <div>
+                    <p className="font-medium">{orfao.display_name ?? orfao.account_id}</p>
+                    <p className="text-xs text-muted-foreground">{orfao.status}</p>
+                  </div>
+                  <Button
+                    variant="destructive"
+                    disabled={!!busy}
+                    onClick={() => setExcluding(orfao)}
+                  >
+                    {t("Excluir")}
+                  </Button>
+                </div>
+              ))}
+            </Card>
+          )}
+          <AlertDialog open={!!excluding} onOpenChange={(open) => !open && setExcluding(null)}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{t("Excluir o canal órfão?")}</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {t(
+                    "A linha sai da lista e os avisos dela são fechados. As conversas já recebidas continuam no CRM.",
+                  )}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>{t("Cancelar")}</AlertDialogCancel>
+                <AlertDialogAction onClick={() => excluding && void excluirOrfao(excluding)}>
+                  {t("Excluir canal")}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+          <div className="flex flex-wrap gap-2 self-start">
+            <Button variant="ghost" onClick={() => setEditing(!editing)}>
+              {t("Alterar credencial")}
+            </Button>
+            <Button
+              variant="outline"
+              disabled={!!busy}
+              onClick={() => setConfirmandoDesvincular(true)}
+            >
+              {t("Desvincular perfil")}
+            </Button>
+          </div>
+          <AlertDialog open={confirmandoDesvincular} onOpenChange={(open) => !open && setConfirmandoDesvincular(false)}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{t("Desvincular o perfil?")}</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {t(
+                    "O perfil sai do CRM. Só funciona sem canais sociais ativos: arquive ou exclua os canais antes. Dá para vincular outro perfil depois.",
+                  )}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>{t("Cancelar")}</AlertDialogCancel>
+                <AlertDialogAction onClick={() => void desvincularPerfil()}>
+                  {t("Desvincular")}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
           <AlertDialog open={!!removing} onOpenChange={(open) => !open && setRemoving(null)}>
             <AlertDialogContent>
               <AlertDialogHeader>
