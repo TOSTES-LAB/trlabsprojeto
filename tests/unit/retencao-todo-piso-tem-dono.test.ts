@@ -69,6 +69,13 @@ const DONO_NO_SQL: Record<string, string> = {
   OBSERVACOES_DO_JEV: "fn_expurgar_observacoes_do_jev",
   // migration 0428 — os candidatos ao golden set (issue #1695).
   CANDIDATOS_GOLDEN: "fn_expurgar_candidatos_do_golden",
+  // migration 0587 — as tabelas append-only da IA, no MESMO commit da migration.
+  TELEMETRIA_DE_IA: "fn_expurgar_telemetria_de_ia_vencida",
+  RITMO_DE_ENVIO: "fn_expurgar_ritmo_de_envio_vencido",
+  COPIAS_ENVIADAS: "fn_expurgar_copias_enviadas_vencidas",
+  CHECKPOINTS: "fn_expurgar_checkpoints_superados",
+  // #5391 (fatia 4b) — identidade do clique Meta (IP, navegador e fbc/fbp de query_raw).
+  IDENTIDADE_DO_CLIQUE: "fn_expurgar_identidade_do_clique_vencida",
 };
 
 /**
@@ -95,6 +102,9 @@ const SEM_FUNCAO_NO_SQL: Record<string, string> = {
   // A razão está escrita em `politica.ts`, ao lado da declaração — a captação é
   // a mesma exceção, com a mesma frase.
   RASCUNHO: "admin client",
+  // Módulo Hotelaria (decisão L8): o recibo de entrega. DELETE do admin client,
+  // chamado só onde o módulo está instalado — a tabela não existe nos outros.
+  RECEBIMENTOS_DA_HOTELARIA: "admin client",
 };
 
 function paresDeclarados(): string[] {
