@@ -34,12 +34,12 @@
  *     da captura da issue, medida pixel a pixel — precisa do mesmo piso.
  *  3. **O caminho único de render**, por CASO ESTRUTURAL e não por lista fixa:
  *     nenhum uso do chip pode passar `style=` ou classe de cor, e
- *     `estiloDoChip` só pode ser importado pelo próprio chip. Uma tela nova que
+ *     `estiloDoChip` só pode ser importado pelo próprio chip (e pelo rótulo do
+ *     canal, #5469, que usa a mesma régua para o número). Uma tela nova que
  *     use o chip é aceita automaticamente; uma que pinte cor sozinha reprova.
  *
- * Os tons saem com nome lido do `NOME_DO_TOM` do painel (texto, não import:
- * teste de lib não importa `@/app`), para que a falha diga "Âmbar" e não só
- * `#ffb224`.
+ * Os tons saem com nome lido do `NOME_DO_TOM` da lib (desde a #2718), para que
+ * a falha diga "Âmbar" e não só `#ffb224`.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -54,7 +54,7 @@ import {
   razaoDeContraste,
 } from "@/lib/branding/contraste";
 import { deltaEOklab } from "@/lib/branding/rampa";
-import { PALETA_DE_ETIQUETAS, estiloDoChip } from "@/lib/tags/cor-da-etiqueta";
+import { NOME_DO_TOM, PALETA_DE_ETIQUETAS, estiloDoChip } from "@/lib/tags/cor-da-etiqueta";
 
 const raiz = process.cwd();
 /** O piso a olho nu, o dobro do de dicromacia — a mesma proporção do design system. */
@@ -69,14 +69,9 @@ const PISO_A_OLHO_NU = 0.1;
  */
 const CORES_DA_CAPTURA_DA_ISSUE = ["#4b60d8", "#6f6f6f", "#1aa494", "#fcb540", "#e35537"];
 
-/** `NOME_DO_TOM` lido como TEXTO do painel — teste de lib não importa `@/app`. */
+/** `NOME_DO_TOM` mora na lib desde a #2718, junto da paleta que ele rotula. */
 function nomesDosTons(): Record<string, string> {
-  const painel = readFileSync(join(raiz, "app/app/settings/tags/_painel.tsx"), "utf8");
-  const bloco = painel.slice(painel.indexOf("const NOME_DO_TOM"));
-  const mapa = bloco.slice(0, bloco.indexOf("};"));
-  const saida: Record<string, string> = {};
-  for (const m of mapa.matchAll(/"(#[0-9a-f]{6})":\s*"([^"]+)"/g)) saida[m[1]!] = m[2]!;
-  return saida;
+  return NOME_DO_TOM;
 }
 
 function arquivosDe(pasta: string, extensao: string): string[] {
@@ -286,12 +281,23 @@ describe("o caminho único de render do chip", () => {
     expect(usos, "nenhum uso de <ChipDeEtiqueta> encontrado — a varredura parou de funcionar").toBeGreaterThan(0);
   });
 
-  it("`estiloDoChip` é importado só pelo chip — ninguém mais pinta cor de etiqueta", () => {
+  it("`estiloDoChip` só é importado por quem PINTA a paleta — ninguém mais", () => {
     const importadores: string[] = [];
     for (const arquivo of arquivosDaUi()) {
       const texto = readFileSync(join(raiz, arquivo), "utf8");
       if (texto.includes("estiloDoChip")) importadores.push(arquivo);
     }
-    expect(importadores.sort()).toEqual(["components/tags/ChipDeEtiqueta.tsx"]);
+    // O rótulo do canal (#5469) pinta a cor do NÚMERO com a mesma paleta e a
+    // mesma régua de frente. Ele não é chip de etiqueta (não lê o mapa de
+    // etiquetas nem tem nome de tag), e a frente continua vindo de
+    // `estiloDoChip`, nunca de classe: é o segundo usuário legítimo da régua.
+    // O seletor da cor do número é o TERCEIRO, e pelo mesmo motivo: a prévia
+    // tem de mostrar exatamente a cor que o rótulo vai usar — se ela pintasse
+    // por conta própria, a pessoa escolheria uma cor e veria outra.
+    expect(importadores.sort()).toEqual([
+      "components/channels/RotuloDoCanal.tsx",
+      "components/channels/SeletorDeCorDoCanal.tsx",
+      "components/tags/ChipDeEtiqueta.tsx",
+    ]);
   });
 });
